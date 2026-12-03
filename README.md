@@ -10,3 +10,36 @@ Public, multi-backend end-to-end and layer benchmarks for [Keras](https://keras.
 1. **Demonstrate multi-backend Keras:** Run identical workloads across backends (`JAX`, `TensorFlow`, `PyTorch`, `MLX`, `OpenVINO`, `Paddle`, `NumPy`).
 2. **Measure and improve Keras performance:** Track throughput, step latency, time-to-first-token (TTFT), compile time, and peak device memory, and compare against non-Keras baselines.
 3. **Improve end-to-end coverage:** Exercise real-world workflows (inference, fine-tuning, quantization, etc.) across accelerators (`TPU`, `GPU`, `CPU`, `Apple Silicon`, `Intel NPU`, `AMD ROCm`).
+
+## Quickstart
+
+Create a virtual environment with [`uv`](https://docs.astral.sh/uv/) and install the package along with your target Keras backend (for example, `jax`, `tensorflow`, `torch`, or `keras-mlx`):
+
+```bash
+uv venv
+uv pip install -e . jax
+```
+
+Run the MVP inference benchmark in a fresh per-config subprocess:
+
+```bash
+uv run --no-sync keras-benchmarks \
+  --workload inference \
+  --backend jax \
+  --model mlp \
+  --compile-mode compiled
+```
+
+Or run across multiple backends sequentially (each in its own subprocess):
+
+```bash
+uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp
+```
+
+Per-run JSON results are written to `results/<YYYY-MM>/` using the filename format:
+
+```text
+results/<YYYY-MM>/{workload}-{backend}-{accelerator}-{topology}-{model}-{compile_mode}-{precision}-{run_id}.json
+```
+
+See [Submitting Benchmark Results](CONTRIBUTING.md#submitting-benchmark-results) for a step-by-step guide on running benchmarks and opening a PR.
