@@ -1,0 +1,147 @@
+import argparse
+import os
+import subprocess
+import sys
+
+from keras_benchmarks import backend_utils
+from keras_benchmarks.workloads import inference
+
+SUPPORTED_BACKENDS = (
+    "jax",
+    "tensorflow",
+    "torch",
+    "mlx",
+    "openvino",
+    "paddle",
+    "numpy",
+)
+SUPPORTED_WORKLOADS = ("inference",)
+
+
+def run_benchmark_subprocess(
+    workload: str,
+    backend: str,
+    model: str,
+    compile_mode: str,
+    precision: str,
+    batch_size: int,
+    num_warmup_runs: int,
+    num_repeats: int,
+    source: str,
+    results_dir: str,
+    steps_per_repeat: int = 10,
+) -> None:
+    if workload not in SUPPORTED_WORKLOADS:
+        raise ValueError(
+            f"Unsupported workload '{workload}'. "
+            f"Choose from: {', '.join(SUPPORTED_WORKLOADS)}."
+        )
+    if backend not in SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"Unsupported backend '{backend}'. "
+            f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
+        )
+
+    env = os.environ.copy()
+    env["KERAS_BACKEND"] = backend
+
+    cmd = [
+        sys.executable,
+        "-m",
+        f"keras_benchmarks.workloads.{workload}",
+        "--model",
+        model,
+        "--compile-mode",
+        compile_mode,
+        "--precision",
+        precision,
+        "--batch-size",
+        str(batch_size),
+        "--num-warmup-runs",
+        str(num_warmup_runs),
+        "--num-repeats",
+        str(num_repeats),
+        "--steps-per-repeat",
+        str(steps_per_repeat),
+        "--source",
+        source,
+        "--results-dir",
+        results_dir,
+    ]
+    subprocess.run(cmd, env=env, check=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run Keras benchmarks in fresh per-config subprocesses."
+    )
+    parser.add_argument(
+        "--workload",
+        default="inference",
+        choices=SUPPORTED_WORKLOADS,
+        help="Benchmark workload module to run (default: inference).",
+    )
+    parser.add_argument(
+        "--backend",
+        default=os.environ.get("KERAS_BACKEND", "jax"),
+        help=(
+            "Keras backend or comma-separated list of backends "
+            "(default: $KERAS_BACKEND or jax)."
+        ),
+    )
+    inference.add_inference_args(parser)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    backends = [b.strip() for b in args.backend.split(",") if b.strip()]
+    if not backends:
+        parser.error("At least one backend must be specified.")
+
+    failed_backends: list[str] = []
+    for backend in backends:
+        compile_mode = args.compile_mode
+        if compile_mode is None:
+            compile_mode = (
+                "compiled"
+                if backend_utils.supports_compile(backend)
+                else "eager"
+            )
+        elif compile_mode == "compiled" and not backend_utils.supports_compile(
+            backend
+        ):
+            print(
+                f"compile_mode='compiled' is not supported for backend "
+                f"'{backend}'.",
+                file=sys.stderr,
+            )
+            failed_backends.append(backend)
+            continue
+        try:
+            run_benchmark_subprocess(
+                workload=args.workload,
+                backend=backend,
+                model=args.model,
+                compile_mode=compile_mode,
+                precision=args.precision,
+                batch_size=args.batch_size,
+                num_warmup_runs=args.num_warmup_runs,
+                num_repeats=args.num_repeats,
+                steps_per_repeat=args.steps_per_repeat,
+                source=args.source,
+                results_dir=args.results_dir,
+            )
+        except subprocess.CalledProcessError as exc:
+            print(
+                f"Benchmark failed for backend '{backend}' "
+                f"(exit code {exc.returncode}).",
+                file=sys.stderr,
+            )
+            failed_backends.append(backend)
+    return 1 if failed_backends else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
