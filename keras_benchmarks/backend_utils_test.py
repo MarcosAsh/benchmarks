@@ -122,7 +122,57 @@ def test_macos_chip_name_via_sysctl(monkeypatch) -> None:
     assert hw["device_name"] == "Apple M4"
 
 
-def test_torch_mps_on_darwin_uses_chip_name(monkeypatch) -> None:
+class _FakeTensor:
+    def __init__(self, device: object) -> None:
+        self.device = device
+
+
+def _torch_device(type_: str, index: int | None = None) -> object:
+    return types.SimpleNamespace(type=type_, index=index)
+
+
+def _install_fake_torch(
+    monkeypatch,
+    keras_device: str = "cpu",
+    *,
+    keras_backend: str = "torch",
+    cuda: bool = False,
+    mps: bool = False,
+) -> list[tuple]:
+    calls: list[tuple] = []
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _FakeTensor
+    fake_torch.device = _torch_device
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: cuda,
+        current_device=lambda: 0,
+        device_count=lambda: 2,
+        get_device_name=lambda index: f"GPU {index}",
+        synchronize=lambda d=None: calls.append(("cuda.synchronize", d)),
+        max_memory_allocated=lambda d=None: (
+            calls.append(("cuda.max_memory_allocated", d)) or 1024**3
+        ),
+    )
+    fake_torch.backends = types.SimpleNamespace(
+        mps=types.SimpleNamespace(is_available=lambda: mps)
+    )
+    fake_torch.mps = types.SimpleNamespace(
+        synchronize=lambda: calls.append(("mps.synchronize",)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    type_, _, index = keras_device.partition(":")
+    resolved = _torch_device(type_, int(index) if index else None)
+    fake_keras = types.ModuleType("keras")
+    fake_keras.config = types.SimpleNamespace(backend=lambda: keras_backend)
+    fake_keras.ops = types.SimpleNamespace(
+        zeros=lambda _shape: _FakeTensor(resolved)
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    return calls
+
+
+def test_torch_mps_on_darwin_reports_gpu(monkeypatch) -> None:
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     monkeypatch.setattr(
         subprocess,
@@ -133,18 +183,68 @@ def test_torch_mps_on_darwin_uses_chip_name(monkeypatch) -> None:
             else ""
         ),
     )
-    fake_torch = types.ModuleType("torch")
-    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
-    fake_torch.mps = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    calls = _install_fake_torch(monkeypatch, "mps", mps=True)
 
-    hw = backend_utils.get_hardware_metadata("torch")
-    assert hw == {
-        "accelerator": "Apple Silicon",
+    assert backend_utils.get_hardware_metadata("torch") == {
+        "accelerator": "GPU",
         "device_name": "Apple M4",
         "num_chips": 1,
         "topology": "1x1",
     }
+    backend_utils.sync_backend("torch")
+    assert calls == [("mps.synchronize",)]
+
+
+def test_torch_forced_cpu_reports_cpu(monkeypatch) -> None:
+    # MPS is there, but Keras was told to use the CPU.
+    calls = _install_fake_torch(monkeypatch, "cpu", mps=True)
+
+    assert backend_utils.get_hardware_metadata("torch")["accelerator"] == "CPU"
+    backend_utils.sync_backend("torch")
+    assert backend_utils.get_device_peak_memory_gb("torch") is None
+    assert calls == []
+
+
+def test_torch_forced_cuda_index_uses_that_gpu(monkeypatch) -> None:
+    calls = _install_fake_torch(monkeypatch, "cuda:1", cuda=True)
+
+    hw = backend_utils.get_hardware_metadata("torch")
+    assert hw["accelerator"] == "GPU"
+    assert hw["device_name"] == "GPU 1"
+    backend_utils.sync_backend("torch")
+    assert backend_utils.get_device_peak_memory_gb("torch") == 1.0
+    assert [(name, d.type, d.index) for name, d in calls] == [
+        ("cuda.synchronize", "cuda", 1),
+        ("cuda.max_memory_allocated", "cuda", 1),
+    ]
+
+
+def test_torch_sync_uses_the_output_device(monkeypatch) -> None:
+    calls = _install_fake_torch(monkeypatch, "cpu", cuda=True)
+
+    backend_utils.sync_backend("torch", _FakeTensor(_torch_device("cuda", 1)))
+    assert [(name, d.type, d.index) for name, d in calls] == [
+        ("cuda.synchronize", "cuda", 1),
+    ]
+
+
+def test_torch_device_follows_each_call(monkeypatch) -> None:
+    _install_fake_torch(monkeypatch, "cpu", cuda=True)
+    assert backend_utils.get_hardware_metadata("torch")["accelerator"] == "CPU"
+    _install_fake_torch(monkeypatch, "cuda:0", cuda=True)
+    assert backend_utils.get_hardware_metadata("torch")["accelerator"] == "GPU"
+
+
+def test_torch_under_another_keras_backend(monkeypatch) -> None:
+    calls = _install_fake_torch(
+        monkeypatch, "cpu", keras_backend="numpy", cuda=True
+    )
+
+    assert backend_utils.get_hardware_metadata("torch")["accelerator"] == "GPU"
+    backend_utils.sync_backend("torch")
+    assert [(name, d.type) for name, d in calls] == [
+        ("cuda.synchronize", "cuda")
+    ]
 
 
 def test_tensorflow_gpu_hardware_metadata_and_fallback(monkeypatch) -> None:
@@ -249,7 +349,7 @@ def test_mlx_hardware_metadata_darwin_gpu(monkeypatch) -> None:
     _install_fake_mlx(monkeypatch, is_gpu=True)
 
     assert backend_utils.get_hardware_metadata("mlx") == {
-        "accelerator": "Apple Silicon",
+        "accelerator": "GPU",
         "device_name": "Apple M4",
         "num_chips": 1,
         "topology": "1x1",
@@ -496,3 +596,44 @@ def test_mlx_launch_starts_each_output(monkeypatch) -> None:
     assert launched == ["out0", "out1"]
     # Eager backends compute each step as it is called.
     backend_utils.launch_backend("numpy", "out")
+
+
+def _broken_keras(error: Exception) -> types.ModuleType:
+    def backend() -> str:
+        raise error
+
+    keras = types.ModuleType("keras")
+    keras.config = types.SimpleNamespace(backend=backend)
+    return keras
+
+
+@pytest.mark.parametrize(
+    "keras",
+    [
+        # Importing keras fails, as it does when its backend is not installed.
+        None,
+        # A jaxlib that does not match jax fails while Keras loads it.
+        _broken_keras(RuntimeError("jaxlib version mismatch")),
+    ],
+)
+def test_torch_without_a_loadable_keras_backend(monkeypatch, keras) -> None:
+    calls = _install_fake_torch(monkeypatch, "cpu", cuda=True)
+    monkeypatch.setitem(sys.modules, "keras", keras)
+
+    backend_utils.sync_backend("torch")
+    assert backend_utils.get_hardware_metadata("torch")["accelerator"] == "GPU"
+    assert [(name, d.type, d.index) for name, d in calls] == [
+        ("cuda.synchronize", "cuda", 0),
+    ]
+
+
+def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
+    calls = _install_fake_torch(monkeypatch, "cpu", cuda=True)
+    monkeypatch.setitem(
+        sys.modules, "keras", _broken_keras(AssertionError("keras was loaded"))
+    )
+
+    backend_utils.sync_backend("torch", _FakeTensor(_torch_device("cuda", 1)))
+    assert [(name, d.type, d.index) for name, d in calls] == [
+        ("cuda.synchronize", "cuda", 1),
+    ]
