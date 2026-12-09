@@ -144,6 +144,10 @@ class BackendAdapter:
     def sync(self, output: object = None) -> None:
         return None
 
+    def launch(self, output: object) -> None:
+        """Start computing `output` on backends that only run on demand."""
+        return None
+
     def get_device_peak_memory_gb(self) -> float | None:
         return None
 
@@ -440,6 +444,12 @@ class MlxAdapter(BackendAdapter):
         else:
             mx.synchronize()
 
+    def launch(self, output: object) -> None:
+        import mlx.core as mx
+
+        # MLX is lazy, so a step output dropped unevaluated never runs.
+        mx.async_eval(output)
+
     def get_device_peak_memory_gb(self) -> float | None:
         try:
             import mlx.core as mx
@@ -514,6 +524,10 @@ def get_hardware_metadata(backend: str) -> dict[str, object]:
 
 def sync_backend(backend: str, output: object = None) -> None:
     get_backend_adapter(backend).sync(output)
+
+
+def launch_backend(backend: str, output: object) -> None:
+    get_backend_adapter(backend).launch(output)
 
 
 def get_device_peak_memory_gb(backend: str) -> float | None:
