@@ -56,6 +56,12 @@ def test_run_inference_averages_multiple_steps_per_repeat(monkeypatch) -> None:
         lambda _model, _backend, _mode: fake_step,
     )
     monkeypatch.setattr(backend_utils, "sync_backend", lambda *_args: None)
+    launched: list[object] = []
+    monkeypatch.setattr(
+        backend_utils,
+        "launch_backend",
+        lambda _backend, out: launched.append(out),
+    )
     monkeypatch.setattr(
         backend_utils,
         "get_hardware_metadata",
@@ -81,6 +87,8 @@ def test_run_inference_averages_multiple_steps_per_repeat(monkeypatch) -> None:
         steps_per_repeat=4,
     )
     assert step_calls == 9
+    # Every timed step is launched.
+    assert launched == ["out"] * 8
     assert result.num_warmup_runs == 1
     assert result.num_repeats == 2
     assert len(result.ms_per_step_runs) == 2

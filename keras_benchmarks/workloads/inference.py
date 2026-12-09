@@ -100,6 +100,7 @@ def run_inference(
         out = None
         for _ in range(steps_per_repeat):
             out = step_fn(x)
+            backend_utils.launch_backend(backend, out)
         backend_utils.sync_backend(backend, out)
         elapsed_ms = (time.perf_counter() - step_start) * 1000.0
         ms_per_step_runs.append(round(elapsed_ms / steps_per_repeat, 4))

@@ -14,7 +14,8 @@ def _install_fake_mlx(
     is_gpu: bool,
     device_info: dict[str, str] | None = None,
     peak_memory_bytes: int | None = None,
-) -> None:
+) -> list[object]:
+    launched: list[object] = []
     gpu_token = object()
     cpu_token = object()
     mlx_pkg = types.ModuleType("mlx")
@@ -28,9 +29,11 @@ def _install_fake_mlx(
         mlx_core.device_info = lambda: device_info
     if peak_memory_bytes is not None:
         mlx_core.get_peak_memory = lambda: peak_memory_bytes
+    mlx_core.async_eval = launched.append
     mlx_pkg.core = mlx_core
     monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
     monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+    return launched
 
 
 def test_host_metadata_helpers() -> None:
@@ -484,3 +487,12 @@ def test_make_inference_step_rejects_invalid_and_unsupported() -> None:
     for backend in ("numpy", "openvino", "paddle"):
         with pytest.raises(ValueError, match="not supported"):
             backend_utils.make_inference_step(object(), backend, "compiled")
+
+
+def test_mlx_launch_starts_each_output(monkeypatch) -> None:
+    launched = _install_fake_mlx(monkeypatch, is_gpu=True)
+    backend_utils.launch_backend("mlx", "out0")
+    backend_utils.launch_backend("mlx", "out1")
+    assert launched == ["out0", "out1"]
+    # Eager backends compute each step as it is called.
+    backend_utils.launch_backend("numpy", "out")
