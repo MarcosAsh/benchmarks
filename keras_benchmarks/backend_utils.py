@@ -318,21 +318,48 @@ class TorchAdapter(BackendAdapter):
     distribution_name = "torch"
     supports_compile = True
 
+    @staticmethod
+    def _device(output: object = None) -> object:
+        import torch
+
+        if isinstance(output, torch.Tensor):
+            return output.device
+        try:
+            import keras
+
+            on_torch = keras.config.backend() == "torch"
+        except (ImportError, RuntimeError, ValueError):
+            # Keras could not load its configured backend.
+            on_torch = False
+        if on_torch:
+            # Where Keras puts new tensors, after KERAS_TORCH_DEVICE and any
+            # `keras.device()` scope.
+            return keras.ops.zeros(()).device
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
             import torch
 
-            if torch.cuda.is_available():
+            device = self._device()
+            if device.type == "cuda":
+                index = device.index
+                if index is None:
+                    index = torch.cuda.current_device()
                 count = torch.cuda.device_count()
                 return {
                     "accelerator": "GPU",
-                    "device_name": torch.cuda.get_device_name(0),
+                    "device_name": torch.cuda.get_device_name(index),
                     "num_chips": count,
                     "topology": f"{count}x1",
                 }
-            if hasattr(torch, "mps") and torch.mps.is_available():
+            if device.type == "mps":
                 return {
-                    "accelerator": "Apple Silicon",
+                    "accelerator": "GPU",
                     "device_name": _get_cpu_name(),
                     "num_chips": 1,
                     "topology": "1x1",
@@ -344,17 +371,19 @@ class TorchAdapter(BackendAdapter):
     def sync(self, output: object = None) -> None:
         import torch
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        elif hasattr(torch, "mps") and torch.mps.is_available():
+        device = self._device(output)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        elif device.type == "mps":
             torch.mps.synchronize()
 
     def get_device_peak_memory_gb(self) -> float | None:
         try:
             import torch
 
-            if torch.cuda.is_available():
-                peak_bytes = torch.cuda.max_memory_allocated()
+            device = self._device()
+            if device.type == "cuda":
+                peak_bytes = torch.cuda.max_memory_allocated(device)
                 return round(peak_bytes / (1024**3), 4)
         except Exception:
             pass
@@ -412,7 +441,7 @@ class MlxAdapter(BackendAdapter):
 
             if platform.system() == "Darwin":
                 return {
-                    "accelerator": "Apple Silicon",
+                    "accelerator": "GPU",
                     "device_name": _get_cpu_name(),
                     "num_chips": 1,
                     "topology": "1x1",
