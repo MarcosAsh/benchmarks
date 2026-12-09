@@ -29,7 +29,8 @@ def run_benchmark_subprocess(
     num_repeats: int,
     source: str,
     results_dir: str,
-    steps_per_repeat: int = 10,
+    steps_per_repeat: int | None = None,
+    min_repeat_ms: float = 200.0,
 ) -> None:
     if workload not in SUPPORTED_WORKLOADS:
         raise ValueError(
@@ -61,13 +62,15 @@ def run_benchmark_subprocess(
         str(num_warmup_runs),
         "--num-repeats",
         str(num_repeats),
-        "--steps-per-repeat",
-        str(steps_per_repeat),
+        "--min-repeat-ms",
+        str(min_repeat_ms),
         "--source",
         source,
         "--results-dir",
         results_dir,
     ]
+    if steps_per_repeat is not None:
+        cmd += ["--steps-per-repeat", str(steps_per_repeat)]
     subprocess.run(cmd, env=env, check=True)
 
 
@@ -130,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                 num_warmup_runs=args.num_warmup_runs,
                 num_repeats=args.num_repeats,
                 steps_per_repeat=args.steps_per_repeat,
+                min_repeat_ms=args.min_repeat_ms,
                 source=args.source,
                 results_dir=args.results_dir,
             )
