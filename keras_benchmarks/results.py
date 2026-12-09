@@ -38,6 +38,7 @@ class BenchmarkResult:
     batch_size: int
     num_warmup_runs: int
     num_repeats: int
+    steps_per_repeat: int | None = None
     ms_per_step: float
     ms_per_step_runs: list[float]
     source: str

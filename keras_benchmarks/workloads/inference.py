@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import platform
 import statistics
 import time
@@ -47,6 +48,28 @@ def build_model(model_name: str) -> tuple[keras.Model, tuple[int, ...], str]:
     )
 
 
+def _time_repeat(step_fn, x, backend: str, steps: int) -> float:
+    """Return the milliseconds `steps` back-to-back steps take."""
+    backend_utils.sync_backend(backend)
+    start = time.perf_counter()
+    out = None
+    for _ in range(steps):
+        out = step_fn(x)
+        backend_utils.launch_backend(backend, out)
+    backend_utils.sync_backend(backend, out)
+    return (time.perf_counter() - start) * 1000.0
+
+
+def _calibrate_steps_per_repeat(
+    step_fn, x, backend: str, min_repeat_ms: float
+) -> int:
+    """Double the step count until one repeat takes `min_repeat_ms`."""
+    steps = 1
+    while _time_repeat(step_fn, x, backend, steps) < min_repeat_ms:
+        steps *= 2
+    return steps
+
+
 def run_inference(
     model_name: str = "mlp",
     compile_mode: str | None = None,
@@ -54,8 +77,9 @@ def run_inference(
     batch_size: int = 32,
     num_warmup_runs: int = 1,
     num_repeats: int = 5,
-    steps_per_repeat: int = 10,
+    steps_per_repeat: int | None = None,
     source: str = "internal",
+    min_repeat_ms: float = 200.0,
 ) -> results.BenchmarkResult:
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
@@ -63,8 +87,10 @@ def run_inference(
         raise ValueError("num_warmup_runs must be >= 1.")
     if num_repeats < 1:
         raise ValueError("num_repeats must be >= 1.")
-    if steps_per_repeat < 1:
+    if steps_per_repeat is not None and steps_per_repeat < 1:
         raise ValueError("steps_per_repeat must be >= 1.")
+    if not 0 < min_repeat_ms < math.inf:
+        raise ValueError("min_repeat_ms must be finite and > 0.")
 
     import keras
 
@@ -88,21 +114,22 @@ def run_inference(
         first_out = step_fn(x)
         backend_utils.sync_backend(backend, first_out)
         compile_time_s = round(time.perf_counter() - compile_start, 6)
+        del first_out
 
     for _ in range(num_warmup_runs):
         out = step_fn(x)
         backend_utils.sync_backend(backend, out)
+    # Held outputs would count in the peak memory of the timed steps.
+    del out
+
+    if steps_per_repeat is None:
+        steps_per_repeat = _calibrate_steps_per_repeat(
+            step_fn, x, backend, min_repeat_ms
+        )
 
     ms_per_step_runs: list[float] = []
     for _ in range(num_repeats):
-        backend_utils.sync_backend(backend)
-        step_start = time.perf_counter()
-        out = None
-        for _ in range(steps_per_repeat):
-            out = step_fn(x)
-            backend_utils.launch_backend(backend, out)
-        backend_utils.sync_backend(backend, out)
-        elapsed_ms = (time.perf_counter() - step_start) * 1000.0
+        elapsed_ms = _time_repeat(step_fn, x, backend, steps_per_repeat)
         ms_per_step_runs.append(round(elapsed_ms / steps_per_repeat, 4))
 
     ms_per_step = round(statistics.median(ms_per_step_runs), 4)
@@ -134,6 +161,7 @@ def run_inference(
         batch_size=batch_size,
         num_warmup_runs=num_warmup_runs,
         num_repeats=num_repeats,
+        steps_per_repeat=steps_per_repeat,
         ms_per_step=ms_per_step,
         ms_per_step_runs=ms_per_step_runs,
         compile_time_s=compile_time_s,
@@ -185,8 +213,20 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--steps-per-repeat",
         type=int,
-        default=10,
-        help="Number of timed steps per repeat (default: 10).",
+        default=None,
+        help=(
+            "Number of timed steps per repeat (default: the smallest power "
+            "of 2 that takes --min-repeat-ms)."
+        ),
+    )
+    parser.add_argument(
+        "--min-repeat-ms",
+        type=float,
+        default=200.0,
+        help=(
+            "Shortest repeat, in milliseconds, when --steps-per-repeat is "
+            "not set (default: 200)."
+        ),
     )
     parser.add_argument(
         "--source",
@@ -220,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         num_warmup_runs=args.num_warmup_runs,
         num_repeats=args.num_repeats,
         steps_per_repeat=args.steps_per_repeat,
+        min_repeat_ms=args.min_repeat_ms,
         source=args.source,
     )
     output_path = results.write_result(result, results_dir=args.results_dir)

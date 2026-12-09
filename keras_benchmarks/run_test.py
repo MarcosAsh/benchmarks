@@ -87,14 +87,14 @@ def test_run_parser_validates_model_and_matches_inference() -> None:
 def test_run_default_compile_mode_picks_per_backend(
     monkeypatch,
 ) -> None:
-    calls: list[tuple[str, str, str, int]] = []
+    calls: list[tuple[str, str, str, int | None]] = []
 
     def fake_run_subprocess(
         *,
         workload: str,
         backend: str,
         compile_mode: str,
-        steps_per_repeat: int,
+        steps_per_repeat: int | None,
         **_kwargs: object,
     ) -> None:
         calls.append((workload, backend, compile_mode, steps_per_repeat))
@@ -103,10 +103,10 @@ def test_run_default_compile_mode_picks_per_backend(
     exit_code = run.main(["--backend", "jax,numpy,openvino,paddle"])
     assert exit_code == 0
     assert calls == [
-        ("inference", "jax", "compiled", 10),
-        ("inference", "numpy", "eager", 10),
-        ("inference", "openvino", "eager", 10),
-        ("inference", "paddle", "eager", 10),
+        ("inference", "jax", "compiled", None),
+        ("inference", "numpy", "eager", None),
+        ("inference", "openvino", "eager", None),
+        ("inference", "paddle", "eager", None),
     ]
 
 
@@ -156,3 +156,37 @@ def test_run_continues_after_backend_failure(monkeypatch) -> None:
     exit_code = run.main(["--backend", "jax,numpy"])
     assert attempted == ["jax", "numpy"]
     assert exit_code == 1
+
+
+@pytest.mark.parametrize(
+    ("steps_per_repeat", "expected"),
+    [(None, None), (7, ["--steps-per-repeat", "7"])],
+)
+def test_run_passes_steps_per_repeat_only_when_set(
+    monkeypatch, steps_per_repeat, expected
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: commands.append(cmd)
+    )
+    run.run_benchmark_subprocess(
+        workload="inference",
+        backend="numpy",
+        model="mlp",
+        compile_mode="eager",
+        precision="float32",
+        batch_size=2,
+        num_warmup_runs=1,
+        num_repeats=1,
+        source="internal",
+        results_dir="results",
+        steps_per_repeat=steps_per_repeat,
+        min_repeat_ms=50.0,
+    )
+    (cmd,) = commands
+    assert cmd[cmd.index("--min-repeat-ms") + 1] == "50.0"
+    if expected is None:
+        assert "--steps-per-repeat" not in cmd
+    else:
+        index = cmd.index("--steps-per-repeat")
+        assert cmd[index : index + 2] == expected
